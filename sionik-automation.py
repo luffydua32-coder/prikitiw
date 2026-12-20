@@ -504,17 +504,120 @@ def is_essay_ocr(ocr_text: str) -> bool:
     return ("essay" in lower or "uraian" in lower) and len(options) < 2
 
 
+MODUL_DIR = BASE_DIR / "modul"
+_MODUL_CHUNKS: Optional[List[Dict[str, Any]]] = None
+_STOPWORDS = {
+    "yang", "dan", "atau", "dari", "pada", "untuk", "dengan", "adalah", "dalam", "ini",
+    "itu", "apa", "siapa", "manakah", "berikut", "soal", "pilihan", "ganda", "essay",
+    "cara", "kerja", "jelaskan", "perbedaan", "sebutkan", "bagaimana", "apakah", "fungsi",
+    "tujuan", "contoh", "secara", "singkat", "dimaksud", "antara", "yaitu", "merupakan",
+    "the", "and", "for", "with", "that", "this", "what", "which", "from", "are", "how",
+}
+
+
+def _extract_pdf_text(pdf_path: Path) -> str:
+    """Ekstrak teks PDF via pdftotext (cepat), fallback ke pypdf jika tersedia."""
+    try:
+        res = subprocess.run(["pdftotext", str(pdf_path), "-"], capture_output=True, text=True, timeout=20)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout
+    except Exception:
+        pass
+    try:
+        import pypdf  # type: ignore
+        reader = pypdf.PdfReader(str(pdf_path))
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
+    except Exception:
+        return ""
+
+
+def load_modul_chunks() -> List[Dict[str, Any]]:
+    """Muat dan indeks seluruh file modul (.pdf, .md, .txt) di folder modul/ secara lokal."""
+    global _MODUL_CHUNKS
+    if _MODUL_CHUNKS is not None:
+        return _MODUL_CHUNKS
+
+    chunks: List[Dict[str, Any]] = []
+    if not MODUL_DIR.is_dir():
+        _MODUL_CHUNKS = chunks
+        return chunks
+
+    file_count = 0
+    for path in sorted(MODUL_DIR.rglob("*")):
+        if not path.is_file():
+            continue
+        ext = path.suffix.lower()
+        if ext in (".md", ".txt"):
+            raw = path.read_text(encoding="utf-8", errors="ignore")
+        elif ext == ".pdf":
+            raw = _extract_pdf_text(path)
+        else:
+            continue
+
+        clean = " ".join(raw.split())
+        if not clean:
+            continue
+        file_count += 1
+        step, size = 550, 650
+        for start in range(0, len(clean), step):
+            piece = clean[start : start + size]
+            if len(piece) < 40:
+                continue
+            words = {w for w in re.findall(r"[a-z0-9]{3,}", piece.lower()) if w not in _STOPWORDS}
+            chunks.append({"source": path.name, "text": piece, "words": words})
+
+    _MODUL_CHUNKS = chunks
+    if chunks:
+        print(f"📚 Modul dimuat: {file_count} file ({len(chunks)} bagian referensi siap dipakai)")
+    return chunks
+
+
+def search_modul_context(query_text: str, max_chunks: int = 3, max_chars: int = 1500) -> str:
+    """Cari potongan modul yang paling relevan dengan pertanyaan (0 token)."""
+    chunks = load_modul_chunks()
+    if not chunks or not query_text:
+        return ""
+
+    q_words = {w for w in re.findall(r"[a-z0-9]{3,}", query_text.lower()) if w not in _STOPWORDS}
+    if not q_words:
+        return ""
+
+    scored: List[Tuple[int, Dict[str, Any]]] = []
+    for ch in chunks:
+        overlap = len(q_words & ch["words"])
+        if overlap >= 2:
+            scored.append((overlap, ch))
+
+    if not scored:
+        return ""
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    selected: List[str] = []
+    total = 0
+    for _, ch in scored[:max_chunks]:
+        entry = f"[{ch['source']}] {ch['text']}"
+        if total + len(entry) > max_chars:
+            break
+        selected.append(entry)
+        total += len(entry)
+
+    return "\n".join(selected)
+
+
 def build_text_prompt(ocr_text: str, is_essay: bool) -> str:
-    """Bangun prompt teks untuk soal pilihan ganda atau essay."""
+    """Bangun prompt teks untuk soal pilihan ganda atau essay (plus referensi modul jika cocok)."""
+    modul_ctx = search_modul_context(ocr_text)
+    ref_block = f"Referensi Modul Kuliah (prioritaskan jika relevan):\n{modul_ctx}\n\n" if modul_ctx else ""
+
     if is_essay:
         return (
-            f"Soal Essay:\n{ocr_text}\n\n"
+            f"{ref_block}Soal Essay:\n{ocr_text}\n\n"
             "Berikan jawaban yang singkat, jelas, dan tepat dalam 1-3 kalimat polos tanpa markdown."
         )
     question, options = parse_question_and_options(ocr_text)
     options_block = "\n".join(f"{k}. {v}" for k, v in sorted(options.items()))
     return (
-        f"Soal:\n{question or ocr_text}\n\n"
+        f"{ref_block}Soal:\n{question or ocr_text}\n\n"
         f"Pilihan:\n{options_block or '(lihat teks di atas)'}\n\n"
         "Pilih satu jawaban paling benar. Balas HANYA dengan huruf A, B, C, atau D."
     )
@@ -894,6 +997,7 @@ def solve_question(
 def run_automation(args: argparse.Namespace) -> None:
     """Jalankan alur automasi penuh atau dry-run pada gambar lokal."""
     print("🤖 Sionik AI Automation Starting...")
+    load_modul_chunks()
 
     if args.image:
         img_path = Path(args.image).expanduser().resolve()
