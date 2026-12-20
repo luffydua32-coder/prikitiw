@@ -1,0 +1,6 @@
+.env
+profiles.json
+screenshot*.png
+__pycache__/
+*.pyc
+.venv/
