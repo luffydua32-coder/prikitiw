@@ -1140,15 +1140,32 @@ def run_interactive_menu(args: argparse.Namespace) -> Optional[argparse.Namespac
     return args
 
 
+def apply_zero_config_defaults(args: argparse.Namespace) -> argparse.Namespace:
+    """Aktifkan semua fitur utama otomatis saat dijalankan langsung tanpa argumen."""
+    args.asli = True
+    args.no_launch = True
+    args.auto_scroll = True
+    args.hemat = True
+    args.stop_on_submit = True
+    args.watch = True
+    if not args.serial:
+        args.serial = os.environ.get("ADB_TARGET", "").strip() or None
+    return args
+
+
 def main() -> None:
     load_dotenv_file()
     parser = build_parser()
     args = parser.parse_args()
-    if args.menu or len(sys.argv) == 1:
+    if args.menu:
         configured = run_interactive_menu(args)
         if configured is None:
             return
         args = configured
+    elif len(sys.argv) == 1:
+        args = apply_zero_config_defaults(args)
+    elif not args.serial:
+        args.serial = os.environ.get("ADB_TARGET", "").strip() or None
     run_automation(args)
 
 

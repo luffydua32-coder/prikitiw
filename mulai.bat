@@ -1,3 +1,3 @@
 @echo off
-python "%~dp0sionik-automation.py" --menu %*
+python "%~dp0sionik-automation.py" %*
 pause
