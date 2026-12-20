@@ -14,6 +14,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -69,8 +70,11 @@ Tugasmu:
    - Berikan titik tengah kotak input jawaban pada "answer_xy" dalam koordinat [x, y] skala 0-1000.
 5. Berikan titik tengah tombol Next/Lanjut/Submit pada "next_xy" dalam koordinat [x, y] skala 0-1000, atau null jika tidak terlihat.
 
-Balas HANYA dengan JSON valid tanpa markdown:
-{"question_type": "mcq", "answer": "A", "answer_xy": [500, 450], "next_xy": [500, 920], "is_finished": false}"""
+Balas HANYA dengan JSON valid tanpa markdown.
+Contoh jika pilihan ganda:
+{"question_type": "mcq", "answer": "B", "answer_xy": [500, 450], "next_xy": [500, 920], "is_finished": false}
+Contoh jika essay/uraian:
+{"question_type": "essay", "answer": "Jawaban singkat dan jelas.", "answer_xy": [500, 450], "next_xy": [500, 920], "is_finished": false}"""
 
 
 # ============= ENV & UTILITAS =============
@@ -142,10 +146,39 @@ def list_connected_devices() -> list:
     return devices
 
 
+def parse_target_spec(raw: str) -> Tuple[str, Optional[str]]:
+    """Pisahkan 'IP_OR_SERIAL|folder_modul' menjadi (serial, modul_dir)."""
+    if "|" in raw:
+        serial_part, modul_part = raw.split("|", 1)
+        return serial_part.strip(), modul_part.strip() or None
+    return raw.strip(), None
+
+
+def normalize_serial(raw: str) -> str:
+    """Normalisasi serial/IP ADB: tambahkan :5555 jika hanya berupa IPv4 tanpa port."""
+    val = raw.strip()
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", val):
+        return f"{val}:5555"
+    return val
+
+
+def get_device_screenshot_path(device_id: str, configured_path: str) -> Path:
+    """Gunakan folder sesi terisolasi per device agar multi-HP tidak saling menimpa file."""
+    target = Path(configured_path).expanduser().resolve()
+    if target == DEFAULT_SCREENSHOT_PATH.resolve():
+        safe_id = re.sub(r"[^a-zA-Z0-9._-]", "_", device_id)
+        session_dir = BASE_DIR / "sessions" / safe_id
+        session_dir.mkdir(parents=True, exist_ok=True)
+        return session_dir / "screenshot.png"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def resolve_device_id(requested_serial: Optional[str]) -> Optional[str]:
     """Tentukan device serial: pakai argumen user (auto-connect jika IP:port), atau auto-detect."""
     connected = list_connected_devices()
     if requested_serial:
+        requested_serial = normalize_serial(requested_serial)
         if requested_serial not in connected and ":" in requested_serial:
             print(f"📡 Menyambungkan Wireless ADB ke {requested_serial}...")
             run_adb(["connect", requested_serial])
@@ -445,17 +478,23 @@ def full_image_base64(screenshot_path: Path) -> str:
 
 
 def parse_answer_letter(raw_response: str) -> Optional[str]:
-    """Ambil huruf jawaban valid (A/B/C/D) dari respons teks AI."""
+    """Ambil huruf jawaban valid (A/B/C/D) dari respons teks AI (prioritaskan format JAWABAN: X)."""
     cleaned = raw_response.strip().upper()
     if cleaned in VALID_ANSWERS:
         return cleaned
-    match = re.search(r"\b([ABCD])\b", cleaned) or re.search(r"([ABCD])", cleaned)
+    tagged = re.search(r"JAWABAN\s*[:=]\s*([ABCD])\b", cleaned)
+    if tagged:
+        return tagged.group(1)
+    matches = re.findall(r"\b([ABCD])\b", cleaned)
+    if matches:
+        return matches[-1]
+    match = re.search(r"([ABCD])", cleaned)
     return match.group(1) if match else None
 
 
-def parse_vision_json(raw_response: str) -> Optional[Dict[str, Any]]:
+def parse_vision_json(raw_response: str, expect_essay: bool = False) -> Optional[Dict[str, Any]]:
     """Parse JSON dari Vision AI untuk soal pilihan ganda maupun esai."""
-    text = raw_response.strip()
+    text = re.sub(r"```(?:json)?\s*|\s*```", "", raw_response).strip()
     json_match = re.search(r"\{.*\}", text, re.DOTALL)
     if json_match:
         try:
@@ -464,17 +503,22 @@ def parse_vision_json(raw_response: str) -> Optional[Dict[str, Any]]:
                 return data
             qtype = str(data.get("question_type", "mcq")).strip().lower()
             raw_ans = str(data.get("answer", "")).strip()
-            if qtype == "essay" and raw_ans:
+            if (qtype == "essay" or expect_essay) and raw_ans:
+                if expect_essay and len(raw_ans) <= 2 and raw_ans.upper() in VALID_ANSWERS:
+                    return None
                 data["question_type"] = "essay"
                 data["answer"] = raw_ans
                 return data
-            ans = parse_answer_letter(raw_ans)
-            if ans:
-                data["question_type"] = "mcq"
-                data["answer"] = ans
-                return data
+            if not expect_essay:
+                ans = parse_answer_letter(raw_ans)
+                if ans:
+                    data["question_type"] = "mcq"
+                    data["answer"] = ans
+                    return data
         except json.JSONDecodeError:
             pass
+    if expect_essay:
+        return None
     ans = parse_answer_letter(text)
     if ans:
         return {"question_type": "mcq", "answer": ans, "answer_xy": None, "next_xy": None, "is_finished": False}
@@ -572,7 +616,7 @@ def load_modul_chunks() -> List[Dict[str, Any]]:
     return chunks
 
 
-def search_modul_context(query_text: str, max_chunks: int = 3, max_chars: int = 1500) -> str:
+def search_modul_context(query_text: str, max_chunks: int = 5, max_chars: int = 2500) -> str:
     """Cari potongan modul yang paling relevan dengan pertanyaan (0 token)."""
     chunks = load_modul_chunks()
     if not chunks or not query_text:
@@ -605,21 +649,26 @@ def search_modul_context(query_text: str, max_chunks: int = 3, max_chars: int = 
 
 
 def build_text_prompt(ocr_text: str, is_essay: bool) -> str:
-    """Bangun prompt teks untuk soal pilihan ganda atau essay (plus referensi modul jika cocok)."""
+    """Bangun prompt teks untuk soal pilihan ganda atau essay (plus referensi modul + penalaran singkat)."""
     modul_ctx = search_modul_context(ocr_text)
-    ref_block = f"Referensi Modul Kuliah (prioritaskan jika relevan):\n{modul_ctx}\n\n" if modul_ctx else ""
+    ref_block = f"Referensi Modul Kuliah (utamakan jika relevan):\n{modul_ctx}\n\n" if modul_ctx else ""
 
     if is_essay:
         return (
             f"{ref_block}Soal Essay:\n{ocr_text}\n\n"
-            "Berikan jawaban yang singkat, jelas, dan tepat dalam 1-3 kalimat polos tanpa markdown."
+            "Pikirkan inti jawabannya secara akurat, lalu tulis jawaban yang jelas, lengkap, dan tepat "
+            "dalam 1-3 kalimat polos tanpa markdown."
         )
     question, options = parse_question_and_options(ocr_text)
-    options_block = "\n".join(f"{k}. {v}" for k, v in sorted(options.items()))
+    if len(options) >= 2:
+        options_block = "\n".join(f"{k}. {v}" for k, v in sorted(options.items()))
+        soal_block = f"Soal:\n{question or ocr_text}\n\nPilihan:\n{options_block}"
+    else:
+        soal_block = f"Teks Soal & Pilihan Lengkap:\n{ocr_text}"
     return (
-        f"{ref_block}Soal:\n{question or ocr_text}\n\n"
-        f"Pilihan:\n{options_block or '(lihat teks di atas)'}\n\n"
-        "Pilih satu jawaban paling benar. Balas HANYA dengan huruf A, B, C, atau D."
+        f"{ref_block}{soal_block}\n\n"
+        "Analisis singkat dalam 1-2 kalimat polos tanpa markdown/bullet untuk menentukan jawaban paling tepat, "
+        "lalu akhiri di baris baru dengan format persis: JAWABAN: X (X = A, B, C, atau D)."
     )
 
 
@@ -668,13 +717,16 @@ def ask_openai_text(
         json={
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 300 if is_essay else 10,
+            "max_tokens": 350 if is_essay else 220,
             "temperature": 0,
         },
-        timeout=30,
+        timeout=45,
     )
     if resp.status_code == 200:
         content = resp.json()["choices"][0]["message"]["content"].strip()
+        if not is_essay:
+            reason = content.replace("\n", " ")[:120]
+            print(f"💡 Penalaran AI: {reason}")
         return content if is_essay else parse_answer_letter(content)
     print(f"⚠️ {label} Text HTTP {resp.status_code}: {resp.text[:150]}")
     return None
@@ -686,11 +738,14 @@ def ask_gemini_text(ocr_text: str, api_key: str, model: str, is_essay: bool = Fa
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0, "maxOutputTokens": 300 if is_essay else 10},
+        "generationConfig": {"temperature": 0, "maxOutputTokens": 600 if is_essay else 1024},
     }
-    resp = requests.post(url, json=payload, timeout=30)
+    resp = requests.post(url, json=payload, timeout=45)
     if resp.status_code == 200:
         content = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        if not is_essay:
+            reason = content.replace("\n", " ")[:180]
+            print(f"💡 Penalaran AI: {reason}")
         return content if is_essay else parse_answer_letter(content)
     print(f"⚠️ Gemini Text HTTP {resp.status_code}: {resp.text[:150]}")
     return None
@@ -768,11 +823,11 @@ def ask_claude_text(ocr_text: str, api_key: str, model: str, is_essay: bool = Fa
         },
         json={
             "model": model,
-            "max_tokens": 300 if is_essay else 10,
+            "max_tokens": 350 if is_essay else 220,
             "temperature": 0,
             "messages": [{"role": "user", "content": prompt}],
         },
-        timeout=30,
+        timeout=45,
     )
     if resp.status_code == 200:
         content = resp.json()["content"][0]["text"].strip()
@@ -832,7 +887,7 @@ def get_ai_decision(
 
     openai_base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
     openai_model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-    gemini_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    gemini_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
     groq_model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
     claude_model = os.environ.get("CLAUDE_MODEL", "claude-3-5-haiku-latest")
     essay_mode = is_essay_ocr(ocr_text)
@@ -843,8 +898,13 @@ def get_ai_decision(
                 if not ocr_only:
                     print(f"🤖 Mengirim gambar ke Gemini ({gemini_model}, key #{idx})...")
                     res = ask_gemini_vision(screenshot_path, gkey, gemini_model)
-                    if res and (res.get("answer") or res.get("is_finished")):
+                    if res and res.get("is_finished"):
                         return res.get("answer") or "A", res
+                    if res and res.get("answer"):
+                        if essay_mode and len(str(res["answer"]).strip()) <= 2 and str(res["answer"]).strip().upper() in VALID_ANSWERS:
+                            res = None
+                        else:
+                            return res["answer"], res
                 if ocr_text:
                     print(f"🤖 Mengirim teks OCR ke Gemini ({gemini_model}, key #{idx})...")
                     ans = ask_gemini_text(ocr_text, gkey, gemini_model, is_essay=essay_mode)
@@ -996,7 +1056,14 @@ def solve_question(
 
 def run_automation(args: argparse.Namespace) -> None:
     """Jalankan alur automasi penuh atau dry-run pada gambar lokal."""
-    print("🤖 Sionik AI Automation Starting...")
+    global MODUL_DIR, _MODUL_CHUNKS
+    if getattr(args, "modul_dir", None):
+        mpath = Path(args.modul_dir).expanduser()
+        MODUL_DIR = mpath if mpath.is_absolute() else (BASE_DIR / mpath)
+        _MODUL_CHUNKS = None
+        print(f"📂 Folder modul khusus: {MODUL_DIR}")
+
+    print("🤖 PRIKITIW AI Starting...")
     load_modul_chunks()
 
     if args.image:
@@ -1013,6 +1080,15 @@ def run_automation(args: argparse.Namespace) -> None:
         return
 
     device_id = resolve_device_id(args.serial)
+    if not device_id and args.watch:
+        print(f"⏳ Menunggu device '{args.serial or 'ADB'}' online (retry tiap 5 detik, Ctrl+C untuk batal)...")
+        try:
+            while not device_id:
+                time.sleep(5.0)
+                device_id = resolve_device_id(args.serial)
+        except KeyboardInterrupt:
+            print("\n👋 Batal menunggu koneksi device.")
+            return
     if not device_id:
         return
 
@@ -1023,9 +1099,14 @@ def run_automation(args: argparse.Namespace) -> None:
         package = PACKAGE_ASLI if args.asli else PACKAGE_MOCKUP
         start_app(device_id, package)
         print("⏳ Menunggu app siap...")
-        time.sleep(args.launch_wait)
+        deadline = time.time() + max(args.launch_wait, 6.0)
+        while time.time() < deadline:
+            time.sleep(1.5)
+            snap = extract_uiautomator_snapshot(device_id, screen_size)
+            if is_active_quiz_snapshot(snap):
+                break
 
-    screenshot_path = Path(args.screenshot).expanduser().resolve()
+    screenshot_path = get_device_screenshot_path(device_id, args.screenshot)
     if args.watch:
         run_watch_mode(device_id, screenshot_path, screen_size, args)
         return
@@ -1057,11 +1138,11 @@ def run_automation(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Sionik AI Automation (App & Website)")
+    parser = argparse.ArgumentParser(description="PRIKITIW AI Automation (App & Website)")
     parser.add_argument("--questions", "-n", type=int, default=5, help="Jumlah soal (default: 5)")
-    parser.add_argument("--asli", "-a", action="store_true", help="Gunakan app Sionik asli")
+    parser.add_argument("--asli", "-a", action="store_true", help="Gunakan app ujian asli")
     parser.add_argument("--web", action="store_true", help="Mode Website/Browser (otomatis --no-launch)")
-    parser.add_argument("--serial", "-s", type=str, default=None, help="Device serial ID / IP:port")
+    parser.add_argument("--serial", "--ip", "-s", dest="serial", type=str, default=None, help="Device serial ID / IP[:port] (pisahkan koma untuk paralel)")
     parser.add_argument(
         "--provider",
         choices=["auto", "gemini", "groq", "claude", "openai"],
@@ -1083,6 +1164,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stop-on-submit", action="store_true", help="Berhenti sebelum tap tombol Submit/Selesai")
     parser.add_argument("--watch", "-w", action="store_true", help="Mode standby: pantau layar terus-menerus (0 token saat menunggu)")
     parser.add_argument("--menu", "-m", action="store_true", help="Buka menu interaktif sederhana (2 pengguna)")
+    parser.add_argument("--modul-dir", type=str, default=None, help="Folder modul khusus untuk device ini (default: modul/)")
     parser.add_argument("--delay", type=float, default=1.5, help="Jeda antar soal dalam detik (default: 1.5)")
     parser.add_argument("--launch-wait", type=float, default=4.0, help="Tunggu setelah buka app (default: 4.0)")
     return parser
@@ -1096,50 +1178,156 @@ DEFAULT_PROFILES = [
 
 
 def load_profiles() -> List[Dict[str, str]]:
-    """Muat daftar 2 pengguna dari profiles.json."""
+    """Muat daftar pengguna dari profiles.json."""
     if PROFILES_PATH.is_file():
         try:
             data = json.loads(PROFILES_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, list) and len(data) >= 2:
-                return data[:2]
+            if isinstance(data, list) and data:
+                return data
         except Exception:
             pass
     return [dict(p) for p in DEFAULT_PROFILES]
 
 
 def save_profiles(profiles: List[Dict[str, str]]) -> None:
-    """Simpan daftar 2 pengguna ke profiles.json."""
+    """Simpan daftar pengguna ke profiles.json."""
     PROFILES_PATH.write_text(json.dumps(profiles, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def configure_profiles_menu(profiles: List[Dict[str, str]]) -> List[Dict[str, str]]:
-    """Menu untuk mengubah nama dan IP/Serial ADB ke-2 pengguna."""
-    print("\n⚙️  Pengaturan Pengguna (maks. 2 pengguna)")
-    for idx, prof in enumerate(profiles, 1):
-        new_name = input(f"Nama Pengguna {idx} [{prof['name']}]: ").strip()
-        if new_name:
-            prof["name"] = new_name
-        new_serial = input(f"IP:Port Tailscale / Serial HP {idx} [{prof['serial'] or 'auto'}]: ").strip()
-        if new_serial.lower() == "auto":
-            prof["serial"] = ""
-        elif new_serial:
-            prof["serial"] = new_serial
+def add_or_connect_user_menu(profiles: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Tambah pengguna baru dengan IP HP lalu otomatis tes koneksi ADB."""
+    print("\n➕ Tambah / Hubungkan HP Baru")
+    print("   Pastikan di HP sudah aktif: Mode Pengembang -> Wireless Debugging / ADB.")
+    name = input("Nama pengguna (misal: Pacar): ").strip()
+    if not name:
+        print("⚠️ Nama tidak boleh kosong.")
+        return profiles
+    raw_ip = input("IP HP (misal: 100.xx.xx.xx atau 192.168.1.15:5555): ").strip()
+    if not raw_ip:
+        print("⚠️ IP HP tidak boleh kosong.")
+        return profiles
+
+    serial = normalize_serial(raw_ip)
+    print(f"📡 Menghubungkan ke {serial}...")
+    rc, out, err = run_adb(["connect", serial])
+    if serial in list_connected_devices():
+        print(f"✅ Berhasil terhubung ke {serial}!")
+    else:
+        print(f"⚠️ Belum terhubung ({out or err}). Profil tetap disimpan agar bisa dicoba lagi.")
+
+    for prof in profiles:
+        if prof["name"].lower() == name.lower():
+            prof["serial"] = serial
+            break
+    else:
+        profiles.append({"name": name, "serial": serial})
+
     save_profiles(profiles)
-    print(f"✅ Profil tersimpan di {PROFILES_PATH.name}\n")
+    print(f"💾 Profil '{name}' ({serial}) tersimpan di {PROFILES_PATH.name}\n")
     return profiles
 
 
+def run_parallel_devices(targets: List[Tuple[str, str, Optional[str]]], args: argparse.Namespace) -> None:
+    """Jalankan beberapa HP secara paralel di proses & folder sesi terpisah (anti-bentrok)."""
+    print(f"\n🚀 Menjalankan {len(targets)} HP secara paralel (terisolasi per device)...")
+    print("ℹ️  Tekan Ctrl+C untuk menghentikan semua device.\n")
+
+    procs: List[Tuple[str, subprocess.Popen]] = []
+    print_lock = threading.Lock()
+
+    def stream_output(label: str, pipe: Any) -> None:
+        for line in iter(pipe.readline, ""):
+            with print_lock:
+                print(f"[{label}] {line}", end="", flush=True)
+        pipe.close()
+
+    threads: List[threading.Thread] = []
+    try:
+        for label, raw_serial, modul_dir in targets:
+            serial = normalize_serial(raw_serial)
+            cmd = [
+                sys.executable,
+                "-u",
+                str(Path(__file__).resolve()),
+                "--serial",
+                serial,
+                "--provider",
+                args.provider,
+                "--delay",
+                str(args.delay),
+            ]
+            if modul_dir:
+                cmd.extend(["--modul-dir", modul_dir])
+            if args.web:
+                cmd.append("--web")
+            if args.ocr_only:
+                cmd.append("--ocr-only")
+            if args.dry_run:
+                cmd.append("--dry-run")
+
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            procs.append((label, proc))
+            t = threading.Thread(target=stream_output, args=(label, proc.stdout), daemon=True)
+            t.start()
+            threads.append(t)
+
+        for _, proc in procs:
+            proc.wait()
+    except KeyboardInterrupt:
+        print("\n🛑 Menghentikan semua device...")
+        for _, proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        for _, proc in procs:
+            proc.wait()
+    finally:
+        for t in threads:
+            t.join(timeout=1.0)
+
+
+NON_QUIZ_SCREEN_KEYWORDS = (
+    "silahkan masuk",
+    "username",
+    "password",
+    "sso umkt",
+    "masukkan token",
+    "input token",
+    "kode token",
+    "token ujian",
+    "validasi token",
+    "verifikasi token",
+    "pilih ujian",
+    "daftar ujian",
+    "jadwal ujian",
+    "konfirmasi ujian",
+    "mulai ujian",
+)
+
+
 def is_active_quiz_snapshot(snap: Dict[str, Any]) -> bool:
-    """Pastikan layar saat ini benar-benar halaman soal aktif (bukan login/home/selesai)."""
+    """Pastikan layar saat ini benar-benar halaman soal aktif (bukan login/pilih ujian/token/selesai)."""
     if snap.get("is_finished"):
         return False
     text_lower = snap.get("text", "").lower()
-    if not text_lower or any(k in text_lower for k in ("silahkan masuk", "username", "password", "sso umkt")):
+    if not text_lower or any(k in text_lower for k in NON_QUIZ_SCREEN_KEYWORDS):
         return False
     pos = snap.get("positions", {})
-    has_quiz_markers = any(k in text_lower for k in ("pilihan ganda", "essay", "dijawab", "ragu", "soal "))
     has_options = "A" in pos and "B" in pos
-    return has_quiz_markers or has_options or (snap.get("is_essay") and len(text_lower) >= 20)
+    has_question_num = bool(re.search(r"\bsoal\s*(?:ke\s*|nomor\s*|no\.?\s*)?\d+", text_lower))
+    has_quiz_markers = any(k in text_lower for k in ("pilihan ganda", "dijawab", "ragu"))
+    if "token" in text_lower and not (has_options or has_question_num or has_quiz_markers):
+        return False
+    has_essay_markers = bool(
+        snap.get("is_essay")
+        and (has_question_num or has_quiz_markers or any(k in text_lower for k in ("essay", "uraian")))
+    )
+    return has_options or has_question_num or has_quiz_markers or has_essay_markers
 
 
 def run_watch_mode(
@@ -1191,69 +1379,169 @@ def run_watch_mode(
 
 
 def run_interactive_menu(args: argparse.Namespace) -> Optional[argparse.Namespace]:
-    """Menu interaktif sederhana untuk 2 pengguna tanpa perlu menghafal flag CLI."""
+    """Menu cepat: pilih pengguna, tambah IP HP baru, atau jalankan paralel semua HP."""
     profiles = load_profiles()
     while True:
-        print("\n" + "=" * 46)
-        print("🤖 SIONIK AI - MENU CEPAT (2 PENGGUNA)")
-        print("=" * 46)
+        print("\n" + "=" * 50)
+        print("🤖 PRIKITIW AI - MENU CEPAT & MULTI-HP")
+        print("=" * 50)
         for idx, prof in enumerate(profiles, 1):
             target = prof.get("serial") or "auto-detect"
-            print(f"  [{idx}] {prof['name']} ({target})")
-        print("  [3] Ubah nama / IP HP pengguna")
+            print(f"  [{idx}] Jalankan: {prof['name']} ({target})")
+        print("  [A] Tambah / Hubungkan HP Baru (masukkan IP)")
+        print("  [P] Jalankan SEMUA HP Sekaligus (Paralel & Terisolasi)")
         print("  [0] Keluar")
 
-        choice = input("\nPilih [1/2/3/0] (default 1): ").strip() or "1"
+        choice = input("\nPilih [1/A/P/0] (default 1): ").strip().upper() or "1"
         if choice == "0":
             return None
-        if choice == "3":
-            profiles = configure_profiles_menu(profiles)
+        if choice == "A":
+            profiles = add_or_connect_user_menu(profiles)
             continue
-        if choice in ("1", "2"):
+        if choice == "P":
+            targets = [(p["name"], p["serial"], p.get("modul_dir")) for p in profiles if p.get("serial")]
+            if not targets:
+                print("⚠️ Belum ada IP HP tersimpan. Pilih [A] untuk menambahkan IP HP dulu.")
+                continue
+            run_parallel_devices(targets, args)
+            return None
+        if choice.isdigit() and 1 <= int(choice) <= len(profiles):
             selected = profiles[int(choice) - 1]
             break
         print("⚠️ Pilihan tidak valid.")
 
-    raw_q = input("Jumlah soal [default 5]: ").strip()
-    args.questions = int(raw_q) if raw_q.isdigit() and int(raw_q) > 0 else 5
-
-    print("\nPilih Mode:")
-    print("  [1] Aman + Hemat Token (berhenti sebelum Submit) [default]")
-    print("  [2] Full Otomatis + Hemat Token")
-    print("  [3] Vision Penuh (kirim gambar tiap soal + berhenti sebelum Submit)")
-    print("  [4] Tes 1 Soal (Dry-Run tanpa tap)")
-    print("  [5] Standby / Auto-Watch (tunggu ujian mulai, 0 token saat menunggu)")
-    mode = input("Pilih mode [1/2/3/4/5]: ").strip() or "1"
-
-    args.asli = True
-    args.no_launch = True
-    args.auto_scroll = True
+    args = apply_zero_config_defaults(args)
     args.serial = selected.get("serial") or None
-    args.hemat = mode in ("1", "2", "5")
-    args.stop_on_submit = mode in ("1", "3", "5")
-    args.dry_run = mode == "4"
-    args.watch = mode == "5"
-    if mode == "4":
-        args.questions = 1
-
-    print(f"\n👤 Pengguna: {selected['name']}")
-    if args.watch:
-        print("👀 Masuk ke Mode Standby — silakan mulai ujian kapan saja di HP.")
-    else:
-        input("📱 Buka halaman Soal 1 di HP, lalu tekan ENTER untuk mulai...")
+    if selected.get("modul_dir") and not args.modul_dir:
+        args.modul_dir = selected.get("modul_dir")
+    print(f"\n👤 Pengguna: {selected['name']} ({args.serial or 'auto-detect'})")
+    print("👀 Mode Standby + Hemat Token + Stop-on-Submit aktif!")
     return args
 
 
+def list_modul_subdirs() -> List[Path]:
+    """Scan otomatis seluruh sub-folder di dalam modul/ setiap kali skrip dijalankan."""
+    modul_root = BASE_DIR / "modul"
+    if not modul_root.is_dir():
+        return []
+    return sorted(
+        (p for p in modul_root.iterdir() if p.is_dir() and not p.name.startswith(".")),
+        key=lambda p: p.name.lower(),
+    )
+
+
+def prompt_choose_modul(owner_label: str) -> Optional[str]:
+    """Minta pengguna memilih sub-folder modul untuk HP tertentu (Enter = semua modul)."""
+    subdirs = list_modul_subdirs()
+    if not subdirs:
+        return None
+    print(f"\n📚 Pilih modul untuk {owner_label}:")
+    print("  [0] Semua modul (default)")
+    for idx, folder in enumerate(subdirs, 1):
+        print(f"  [{idx}] {folder.name}")
+    choice = input(f"Pilih modul {owner_label} [0-{len(subdirs)}] (Enter = Semua): ").strip()
+    if choice.isdigit() and 1 <= int(choice) <= len(subdirs):
+        chosen = subdirs[int(choice) - 1]
+        return str(Path("modul") / chosen.name)
+    return None
+
+
+def prompt_startup_session() -> Tuple[str, List[Tuple[str, Optional[str], Optional[str]]]]:
+    """Prompt cepat saat mulai: Sendiri, Cewek Saya Saja, atau Berdua, lalu pilih modul masing-masing."""
+    print("\n" + "=" * 46)
+    print("🤖 PRIKITIW AI - MULAI CEPAT")
+    print("=" * 46)
+    print("  [1] Sendiri (default)")
+    print("  [2] Cewek Saya Saja")
+    print("  [3] Berdua (Saya + Pasangan)")
+    mode = input("Pilih [1/2/3] (Enter = Sendiri): ").strip() or "1"
+
+    defaults = resolve_default_targets()
+    profiles = load_profiles()
+    name_1 = profiles[0].get("name") or "Saya"
+    name_2 = (profiles[1].get("name") if len(profiles) >= 2 else None) or "Cewek Saya"
+
+    def ensure_partner_serial() -> str:
+        s2 = (defaults[1][1] if len(defaults) >= 2 else None) or (
+            profiles[1].get("serial") if len(profiles) >= 2 else ""
+        ) or ""
+        if not s2:
+            raw_ip2 = input(f"IP Tailscale HP {name_2} (misal 100.xx.xx.yy): ").strip()
+            if raw_ip2:
+                s2 = normalize_serial(raw_ip2)
+                if len(profiles) >= 2:
+                    profiles[1]["serial"] = s2
+                else:
+                    profiles.append({"name": name_2, "serial": s2})
+                save_profiles(profiles)
+        return s2
+
+    if mode == "2":
+        serial_2 = ensure_partner_serial()
+        if not serial_2:
+            return "single", []
+        modul_2 = prompt_choose_modul(name_2)
+        return "single", [(name_2, serial_2, modul_2)]
+
+    if mode != "3":
+        serial_1 = defaults[0][1] if defaults else (profiles[0].get("serial") or None)
+        label_1 = defaults[0][0] if defaults else name_1
+        modul_1 = prompt_choose_modul(label_1)
+        return "single", [(label_1, serial_1, modul_1)]
+
+    serial_1 = (defaults[0][1] if len(defaults) >= 1 else None) or profiles[0].get("serial") or ""
+    if not serial_1:
+        raw_ip1 = input(f"IP Tailscale HP {name_1} (misal 100.100.95.24): ").strip()
+        if raw_ip1:
+            serial_1 = normalize_serial(raw_ip1)
+            profiles[0]["serial"] = serial_1
+            save_profiles(profiles)
+
+    serial_2 = ensure_partner_serial()
+
+    modul_1 = prompt_choose_modul(name_1)
+    modul_2 = prompt_choose_modul(name_2)
+
+    result: List[Tuple[str, Optional[str], Optional[str]]] = []
+    if serial_1:
+        result.append((name_1, serial_1, modul_1))
+    if serial_2:
+        result.append((name_2, serial_2, modul_2))
+    return "pair", result
+
+
+def resolve_default_targets() -> List[Tuple[str, str, Optional[str]]]:
+    """Ambil daftar device otomatis dari ADB_TARGET (.env), profiles.json, atau adb devices."""
+    env_target = os.environ.get("ADB_TARGET", "").strip()
+    if env_target:
+        targets: List[Tuple[str, str, Optional[str]]] = []
+        for i, item in enumerate(env_target.split(","), 1):
+            if not item.strip():
+                continue
+            serial, modul_dir = parse_target_spec(item)
+            targets.append((f"HP-{i}", serial, modul_dir))
+        return targets
+    if PROFILES_PATH.is_file():
+        targets = [
+            (p.get("name") or f"HP-{i}", p["serial"], p.get("modul_dir"))
+            for i, p in enumerate(load_profiles(), 1)
+            if p.get("serial")
+        ]
+        if targets:
+            return targets
+    connected = list_connected_devices()
+    return [(f"HP-{i}", s, None) for i, s in enumerate(connected, 1)]
+
+
 def apply_zero_config_defaults(args: argparse.Namespace) -> argparse.Namespace:
-    """Aktifkan semua fitur utama otomatis saat dijalankan langsung tanpa argumen."""
-    args.asli = True
+    """Aktifkan semua fitur utama otomatis saat dijalankan tanpa mode manual (--menu/--questions/--image)."""
+    if not args.web:
+        args.asli = True
     args.no_launch = True
     args.auto_scroll = True
     args.hemat = True
     args.stop_on_submit = True
     args.watch = True
-    if not args.serial:
-        args.serial = os.environ.get("ADB_TARGET", "").strip() or None
     return args
 
 
@@ -1261,15 +1549,62 @@ def main() -> None:
     load_dotenv_file()
     parser = build_parser()
     args = parser.parse_args()
+    has_manual_count = any(flag in sys.argv for flag in ("--questions", "-n"))
     if args.menu:
         configured = run_interactive_menu(args)
         if configured is None:
             return
         args = configured
-    elif len(sys.argv) == 1:
+    elif not args.image and not has_manual_count:
         args = apply_zero_config_defaults(args)
-    elif not args.serial:
-        args.serial = os.environ.get("ADB_TARGET", "").strip() or None
+
+    if args.serial and "," in args.serial:
+        targets: List[Tuple[str, str, Optional[str]]] = []
+        for i, item in enumerate(args.serial.split(","), 1):
+            if not item.strip():
+                continue
+            serial, modul_dir = parse_target_spec(item)
+            targets.append((f"HP-{i}", serial, modul_dir or args.modul_dir))
+        if len(targets) > 1:
+            run_parallel_devices(targets, args)
+            return
+    elif args.serial and "|" in args.serial:
+        serial, modul_dir = parse_target_spec(args.serial)
+        args.serial = serial
+        if modul_dir and not args.modul_dir:
+            args.modul_dir = modul_dir
+    elif not args.serial and not args.image and not args.menu:
+        if sys.stdin.isatty() and not has_manual_count:
+            mode, chosen = prompt_startup_session()
+            if mode == "pair":
+                pair_targets = [(lbl, ser, mod) for lbl, ser, mod in chosen if ser]
+                if len(pair_targets) > 1:
+                    run_parallel_devices(pair_targets, args)
+                    return
+                if len(pair_targets) == 1:
+                    args.serial = pair_targets[0][1]
+                    if pair_targets[0][2] and not args.modul_dir:
+                        args.modul_dir = pair_targets[0][2]
+                else:
+                    print("❌ IP HP belum diisi.")
+                    return
+            elif chosen:
+                args.serial = chosen[0][1]
+                if chosen[0][2] and not args.modul_dir:
+                    args.modul_dir = chosen[0][2]
+            else:
+                print("❌ IP HP belum diisi.")
+                return
+        else:
+            targets = resolve_default_targets()
+            if len(targets) > 1:
+                run_parallel_devices(targets, args)
+                return
+            if len(targets) == 1:
+                args.serial = targets[0][1]
+                if targets[0][2] and not args.modul_dir:
+                    args.modul_dir = targets[0][2]
+
     run_automation(args)
 
 

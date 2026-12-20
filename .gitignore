@@ -1,6 +1,7 @@
 .env
 profiles.json
 modul/
+sessions/
 screenshot*.png
 __pycache__/
 *.pyc
